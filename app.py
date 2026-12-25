@@ -1,0 +1,149 @@
+"""实训室设备借用与归还助手：本地可操作界面。"""
+from datetime import date
+
+import streamlit as st
+
+import ai
+import store
+
+st.set_page_config(page_title="实训室设备借用与归还助手", layout="wide")
+
+
+@st.cache_resource
+def database():
+    conn = store.connect()
+    if conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0:
+        store.rebuild_from_csv(conn)
+    return conn
+
+
+conn = database()
+
+
+def state_text(row, today):
+    return "逾期未还" if row["due_date"] and row["due_date"] < today else "在外"
+
+
+def out_rows(rows, today):
+    return [{
+        "资产编号": r["asset_no"],
+        "设备": f"{r['name']}（{r['model']}）",
+        "借用人": r["borrower"],
+        "用途": r["purpose"] or "",
+        "借出签认": r["loan_at"],
+        "经手老师": r["loan_teacher"],
+        "约定归还日": r["due_date"] or "未约定",
+        "状态": state_text(r, today),
+    } for r in rows]
+
+
+with st.sidebar:
+    st.caption(f"数据文件：{store.DEFAULT_DB}")
+    st.caption("试用时把 BORROW_DB 指向副本，练习记录就不会混进交付数据。")
+
+st.title("实训室设备借用与归还助手")
+st.caption("按登记簿记账：只有老师实际交付、实际点收，才算借出和归还。")
+
+tab_overview, tab_lend, tab_receive, tab_history = st.tabs(["交接概览", "借出", "归还", "设备历史"])
+
+today = date.today().isoformat()
+
+with tab_overview:
+    out = store.out_list(conn)
+    overdue = store.overdue_list(conn, today)
+    column1, column2, column3 = st.columns(3)
+    column1.metric("设备总数", len(store.all_devices(conn)))
+    column2.metric("仍在外面", len(out))
+    column3.metric("逾期未还", len(overdue))
+    if out:
+        st.dataframe(out_rows(out, today), hide_index=True)
+    else:
+        st.info("当前没有在外的设备。")
+    st.caption("约定归还日到了、或同学说已经还了，都不自动结清，以点收为准。")
+
+with tab_lend:
+    st.text_area("把老师或同学的话粘进来", key="raw_text", height=90)
+    if st.button("整理成借用信息", type="primary"):
+        try:
+            st.session_state["candidate"] = ai.extract(st.session_state.get("raw_text", ""))
+            st.session_state.pop("extract_error", None)
+        except ai.ExtractionError as exc:
+            st.session_state.pop("candidate", None)
+            st.session_state["extract_error"] = str(exc)
+
+    if st.session_state.get("extract_error"):
+        st.error(st.session_state["extract_error"])
+
+    candidate = st.session_state.get("candidate") or {}
+    if candidate:
+        st.success("已整理出候选字段，请逐项核对后再确认借出。")
+        if candidate.get("evidence"):
+            st.caption("原文依据：" + candidate["evidence"])
+        if not candidate.get("asset_no"):
+            st.warning("原文没能确定资产编号，请按实物贴纸手工选择。")
+
+    devices = [d["asset_no"] for d in store.all_devices(conn)]
+    guess = candidate.get("asset_no")
+    if guess and guess not in devices:
+        st.warning(f"候选编号“{guess}”不在设备台账里，请重新核对。")
+    index = devices.index(guess) if guess in devices else 0
+
+    with st.form("lend_form"):
+        st.markdown("**确认后借出**")
+        asset = st.selectbox("资产编号（按实物贴纸核对）", devices, index=index)
+        borrower = st.text_input("借用人", value=candidate.get("borrower") or "")
+        purpose = st.text_input("用途", value=candidate.get("purpose") or "")
+        due = st.text_input("约定归还日 YYYY-MM-DD（留空表示没有约定）",
+                            value=candidate.get("due_date") or "")
+        teacher = st.text_input("经手老师（签认）")
+        submitted = st.form_submit_button("确认借出")
+
+    if submitted:
+        try:
+            store.lend(conn, asset, borrower, teacher, purpose, due)
+        except store.BusinessError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.pop("candidate", None)
+            st.success(f"{asset} 已借出给 {borrower}。")
+            st.rerun()
+
+with tab_receive:
+    out = store.out_list(conn)
+    if not out:
+        st.info("当前没有在外的设备，没有可点收的记录。")
+    else:
+        options = {f"{r['asset_no']}｜{r['borrower']}｜借出于 {r['loan_at']}": r["asset_no"]
+                   for r in out}
+        with st.form("receive_form"):
+            pick = st.selectbox("选择要点收的设备（按实物编号核对）", list(options))
+            teacher = st.text_input("点收老师（签认）")
+            submitted = st.form_submit_button("确认点收")
+        if submitted:
+            try:
+                store.receive(conn, options[pick], teacher)
+            except store.BusinessError as exc:
+                st.error(str(exc))
+            else:
+                st.success(f"{options[pick]} 已点收收回。")
+                st.rerun()
+    st.caption("同一台设备只有点收后才能再次借出。")
+
+with tab_history:
+    assets = [d["asset_no"] for d in store.all_devices(conn)]
+    asset = st.selectbox("按设备查历史", assets, key="history_asset")
+    st.write(f"**{asset}** 当前状态：{store.device_state(conn, asset)}")
+    history = store.device_history(conn, asset)
+    if history:
+        st.dataframe([{
+            "页码行号": r["page_row"] or "本机登记",
+            "借用人": r["borrower"],
+            "用途": r["purpose"] or "",
+            "借出签认": r["loan_at"],
+            "经手老师": r["loan_teacher"],
+            "约定归还日": r["due_date"] or "未约定",
+            "点收签认": r["return_at"] or "未点收",
+            "点收老师": r["return_teacher"] or "",
+        } for r in history], hide_index=True)
+    else:
+        st.caption("这台设备目前没有借用记录。")

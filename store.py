@@ -19,6 +19,14 @@ DEFAULT_DB = Path(os.environ.get("BORROW_DB") or DATA_DIR / "borrow.db")
 DEVICES_CSV = BASE_DIR / "值班资料" / "设备台账.csv"
 LEDGER_CSV = BASE_DIR / "值班资料" / "借用登记簿.csv"
 
+SCORE_BASE = 100        # 信誉分满分
+OVERDUE_PENALTY = 10    # 每笔逾期扣分
+MIN_SCORE = 60          # 低于此分不再借出
+DAMAGE_PENALTY = 30     # 损坏扣分
+LOSS_PENALTY = 50       # 丢失扣分
+BONUS_EVERY = 3         # 连续按时点收多少笔给一次奖励
+BONUS_STEP = 5          # 每次奖励加分
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
     asset_no      TEXT PRIMARY KEY,
@@ -39,6 +47,23 @@ CREATE TABLE IF NOT EXISTS loans (
     return_teacher TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_loans_asset ON loans(asset_no);
+CREATE TABLE IF NOT EXISTS incidents (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_no    TEXT NOT NULL REFERENCES devices(asset_no),
+    borrower    TEXT NOT NULL,
+    kind        TEXT NOT NULL,           -- 损坏 / 丢失
+    note        TEXT,
+    occurred_at TEXT NOT NULL,
+    teacher     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS adjustments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    borrower   TEXT NOT NULL,
+    delta      INTEGER NOT NULL,         -- 正数加分、负数扣分
+    reason     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    teacher    TEXT NOT NULL
+);
 """
 
 
@@ -102,6 +127,98 @@ def find_out(conn, asset_no):
     ).fetchone()
 
 
+def on_time_streak(conn, borrower):
+    """从最近一笔往前数，连续按时点收的笔数；未点收或逾期即中断。"""
+    rows = conn.execute(
+        "SELECT due_date,return_at FROM loans WHERE borrower=? AND due_date IS NOT NULL "
+        "ORDER BY loan_at DESC, id DESC", ((borrower or "").strip(),)).fetchall()
+    streak = 0
+    for row in rows:
+        if row["return_at"] and row["return_at"][:10] <= row["due_date"]:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def report_incident(conn, asset_no, borrower, kind, teacher, note=None, moment=None):
+    """登记损坏或丢失：只追加异常事件，不改动历史借还记录。"""
+    asset_no = (asset_no or "").strip()
+    borrower = (borrower or "").strip()
+    teacher = (teacher or "").strip()
+    if not conn.execute("SELECT 1 FROM devices WHERE asset_no=?", (asset_no,)).fetchone():
+        raise BusinessError(f"资产编号“{asset_no}”不在设备台账里，请按实物贴纸核对。")
+    if kind not in ("损坏", "丢失"):
+        raise BusinessError("异常类型只能是损坏或丢失。")
+    if not borrower:
+        raise BusinessError("登记异常必须写明借用人。")
+    if not teacher:
+        raise BusinessError("登记异常必须有老师签认。")
+    cursor = conn.execute(
+        "INSERT INTO incidents(asset_no,borrower,kind,note,occurred_at,teacher) VALUES(?,?,?,?,?,?)",
+        (asset_no, borrower, kind, (note or "").strip() or None, _stamp(moment), teacher))
+    conn.commit()
+    return cursor.lastrowid
+
+
+def adjust_credit(conn, borrower, delta, reason, teacher, moment=None):
+    """老师手动加减信誉分：必须写明理由与经手人。"""
+    borrower = (borrower or "").strip()
+    reason = (reason or "").strip()
+    teacher = (teacher or "").strip()
+    if not borrower:
+        raise BusinessError("必须指定借用人。")
+    if not isinstance(delta, int) or delta == 0:
+        raise BusinessError("调整分值必须是非零整数。")
+    if not reason:
+        raise BusinessError("手动调整必须写明理由。")
+    if not teacher:
+        raise BusinessError("手动调整必须有老师签认。")
+    cursor = conn.execute(
+        "INSERT INTO adjustments(borrower,delta,reason,created_at,teacher) VALUES(?,?,?,?,?)",
+        (borrower, delta, reason, _stamp(moment), teacher))
+    conn.commit()
+    return cursor.lastrowid
+
+
+def credit(conn, borrower, today=None):
+    """按登记簿与异常事件实时推算信誉分，不写回历史记录。
+
+    信誉分 = 100 − 逾期×10 − 损坏×30 − 丢失×50 + 连续守约奖励 + 手动调整，封顶 100、不低于 0。
+    逾期口径：约定归还日已过仍未点收，或点收时间晚于约定归还日；已报丢失的设备不再按逾期重复扣分。
+    """
+    borrower = (borrower or "").strip()
+    day = today.isoformat() if hasattr(today, "isoformat") else str(today or date.today().isoformat())
+    lost = {row[0] for row in conn.execute(
+        "SELECT asset_no FROM incidents WHERE borrower=? AND kind='丢失'", (borrower,))}
+    late = 0
+    for row in conn.execute(
+            "SELECT asset_no,due_date,return_at FROM loans WHERE borrower=? AND due_date IS NOT NULL",
+            (borrower,)):
+        if row["return_at"] is None:
+            if row["asset_no"] not in lost:
+                late += row["due_date"] < day
+        else:
+            late += row["return_at"][:10] > row["due_date"]
+    damaged = conn.execute(
+        "SELECT COUNT(*) FROM incidents WHERE borrower=? AND kind='损坏'", (borrower,)).fetchone()[0]
+    streak = on_time_streak(conn, borrower)
+    bonus = BONUS_STEP * (streak // BONUS_EVERY)
+    manual = conn.execute(
+        "SELECT COALESCE(SUM(delta),0) FROM adjustments WHERE borrower=?", (borrower,)).fetchone()[0]
+    score = (SCORE_BASE - OVERDUE_PENALTY * late - DAMAGE_PENALTY * damaged
+             - LOSS_PENALTY * len(lost) + bonus + manual)
+    score = max(0, min(SCORE_BASE, score))
+    return {"borrower": borrower, "score": score, "overdue": late, "damaged": damaged,
+            "lost": len(lost), "streak": streak, "bonus": bonus, "manual": manual,
+            "blocked": score < MIN_SCORE}
+
+
+def all_credits(conn, today=None):
+    names = [row[0] for row in conn.execute("SELECT DISTINCT borrower FROM loans ORDER BY borrower")]
+    return [credit(conn, name, today) for name in names]
+
+
 def lend(conn, asset_no, borrower, teacher, purpose=None, due_date=None, moment=None):
     asset_no = (asset_no or "").strip()
     borrower = (borrower or "").strip()
@@ -112,6 +229,12 @@ def lend(conn, asset_no, borrower, teacher, purpose=None, due_date=None, moment=
         raise BusinessError("借用人不能为空。")
     if not teacher:
         raise BusinessError("借出必须有经手老师签认。")
+    standing = credit(conn, borrower)
+    if standing["blocked"]:
+        raise BusinessError(
+            f"{borrower} 信誉分 {standing['score']}（逾期 {standing['overdue']} 笔、"
+            f"损坏 {standing['damaged']} 台、丢失 {standing['lost']} 台），"
+            f"低于 {MIN_SCORE} 分，暂不借出。")
     due_date = (due_date or "").strip() or None
     if due_date:
         try:

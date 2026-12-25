@@ -44,7 +44,8 @@ with st.sidebar:
 st.title("实训室设备借用与归还助手")
 st.caption("按登记簿记账：只有老师实际交付、实际点收，才算借出和归还。")
 
-tab_overview, tab_lend, tab_receive, tab_history = st.tabs(["交接概览", "借出", "归还", "设备历史"])
+tab_overview, tab_lend, tab_receive, tab_history, tab_credit = st.tabs(
+    ["交接概览", "借出", "归还", "设备历史", "信誉分"])
 
 today = date.today().isoformat()
 
@@ -129,6 +130,24 @@ with tab_receive:
                 st.rerun()
     st.caption("同一台设备只有点收后才能再次借出。")
 
+    with st.expander("登记异常（损坏 / 丢失）"):
+        st.caption("异常只追加事件，不改动历史借还记录；会影响借用人信誉分。")
+        with st.form("incident_form"):
+            asset_i = st.selectbox("资产编号", [d["asset_no"] for d in store.all_devices(conn)])
+            kind_i = st.selectbox("类型", ["损坏", "丢失"])
+            who_i = st.text_input("借用人")
+            note_i = st.text_input("说明（可选）")
+            teacher_i = st.text_input("经手老师（签认）", key="incident_teacher")
+            ok_i = st.form_submit_button("登记异常")
+        if ok_i:
+            try:
+                store.report_incident(conn, asset_i, who_i, kind_i, teacher_i, note_i)
+            except store.BusinessError as exc:
+                st.error(str(exc))
+            else:
+                st.success(f"已登记 {asset_i} {kind_i}。")
+                st.rerun()
+
 with tab_history:
     assets = [d["asset_no"] for d in store.all_devices(conn)]
     asset = st.selectbox("按设备查历史", assets, key="history_asset")
@@ -147,3 +166,43 @@ with tab_history:
         } for r in history], hide_index=True)
     else:
         st.caption("这台设备目前没有借用记录。")
+
+with tab_credit:
+    st.caption(f"满分 {store.SCORE_BASE}：逾期 −{store.OVERDUE_PENALTY}/笔，损坏 −{store.DAMAGE_PENALTY}，"
+               f"丢失 −{store.LOSS_PENALTY}，连续 {store.BONUS_EVERY} 笔按时点收 +{store.BONUS_STEP}，"
+               f"低于 {store.MIN_SCORE} 分不再借出。")
+    credits = store.all_credits(conn, today)
+    if credits:
+        st.dataframe([{
+            "借用人": c["borrower"],
+            "信誉分": c["score"],
+            "逾期": c["overdue"],
+            "损坏": c["damaged"],
+            "丢失": c["lost"],
+            "连续按时": c["streak"],
+            "手动调整": c["manual"],
+            "是否可借": "可借" if not c["blocked"] else "暂不借出",
+        } for c in sorted(credits, key=lambda c: (c["score"], c["borrower"]))],
+            hide_index=True)
+    else:
+        st.caption("还没有借用人记录。")
+    st.caption("逾期口径：约定归还日已过仍未点收，或点收时间晚于约定归还日；"
+               "已报丢失的设备不再按逾期重复扣分。分数实时推算，不改写历史记录。")
+
+    with st.form("adjust_form"):
+        st.markdown("**手动加减分**（需写明理由，留时间与经手人）")
+        who_adj = st.selectbox("借用人", [c["borrower"] for c in credits] or ["（暂无记录）"],
+                               key="adj_borrower")
+        delta = st.number_input("调整分值（正数加分、负数扣分）", min_value=-50, max_value=50,
+                                value=5, step=5, key="adj_delta")
+        reason = st.text_input("理由", key="adj_reason")
+        teacher_adj = st.text_input("经手老师（签认）", key="adj_teacher")
+        ok_adj = st.form_submit_button("确认调整")
+    if ok_adj:
+        try:
+            store.adjust_credit(conn, who_adj, int(delta), reason, teacher_adj)
+        except store.BusinessError as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"已为 {who_adj} 登记 {int(delta):+d} 分。")
+            st.rerun()

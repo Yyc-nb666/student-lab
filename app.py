@@ -8,6 +8,46 @@ import store
 
 st.set_page_config(page_title="实训室设备借用与归还助手", layout="wide")
 
+st.markdown(
+    """
+    <style>
+    .block-container {padding-top: 2.4rem; padding-bottom: 3rem; max-width: 1180px;}
+    h1 {font-weight: 600; letter-spacing: .4px; color: #3a4560; margin-bottom: .3rem;}
+    h2, h3 {font-weight: 560; color: #44506b;}
+    [data-testid="stSidebar"] {background: #f2f4fa;}
+    [data-testid="stMetric"] {
+        background: #ffffff; border: 1px solid #e9edf6; border-radius: 14px;
+        padding: 14px 18px; box-shadow: 0 2px 12px rgba(92, 108, 148, .06);
+    }
+    [data-testid="stMetricLabel"] p {color: #7c86a2; font-size: .85rem;}
+    [data-testid="stMetricValue"] {color: #3f4d6e;}
+    [data-testid="stForm"] {
+        background: #ffffff; border: 1px solid #e9edf6; border-radius: 14px;
+        padding: 1rem 1.1rem;
+    }
+    [data-testid="stExpander"] details {
+        background: #ffffff; border: 1px solid #e9edf6; border-radius: 14px;
+    }
+    div[data-testid="stDataFrame"] {
+        border: 1px solid #e9edf6; border-radius: 12px; overflow: hidden;
+    }
+    .stTabs [data-baseweb="tab-list"] {gap: .35rem; border-bottom: 1px solid #e9edf6;}
+    .stTabs [data-baseweb="tab"] {
+        border-radius: 10px 10px 0 0; padding: .5rem 1.1rem; color: #7c86a2;
+    }
+    .stTabs [aria-selected="true"] {background: #eef1fa; color: #3f4d6e;}
+    .stButton > button, .stFormSubmitButton > button {
+        border-radius: 10px; border: 1px solid #dfe5f1; background: #ffffff; color: #3f4d6e;
+    }
+    .stButton > button:hover, .stFormSubmitButton > button:hover {
+        border-color: #b9c6e6; background: #f6f8fd; color: #3f4d6e;
+    }
+    [data-testid="stCaptionContainer"] p {color: #8b93a7;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 
 @st.cache_resource
 def database():
